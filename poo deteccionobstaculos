@@ -1,0 +1,441 @@
+import cv2
+import numpy as np
+from ultralytics import YOLO
+import time
+from flask import Flask, render_template_string, Response, stream_with_context, jsonify
+import threading
+import base64
+import socket
+import traceback
+
+app = Flask(__name__)
+
+class AIDistanceDetector:
+    def __init__(self, camera_source=0):
+        # Cargar modelo YOLO
+        print("Cargando modelo YOLO...")
+        self.model = YOLO('yolov8n.pt')
+        
+        # Abrir cámara
+        print("Conectando con cámara...")
+        self.cap = cv2.VideoCapture(camera_source)
+        
+        if isinstance(camera_source, str):
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            time.sleep(2)
+        
+        if not self.cap.isOpened():
+            raise Exception("No se pudo abrir la cámara")
+        
+        # Leer un frame de prueba
+        ret, test_frame = self.cap.read()
+        if not ret or test_frame is None:
+            raise Exception("No se puede leer frames de la cámara")
+        
+        print(f"✓ Cámara conectada - Resolución: {test_frame.shape[1]}x{test_frame.shape[0]}")
+        
+        # Parámetros de objetos conocidos (cm)
+        self.KNOWN_DISTANCES = {
+            'person': 170,
+            'car': 150,
+            'chair': 90,
+            'bottle': 25,
+            'cell phone': 15,
+            'laptop': 35,
+            'cup': 12,
+            'book': 25,
+            'dog': 50,
+            'cat': 30,
+            'bicycle': 100,
+            'backpack': 45,
+        }
+        
+        self.focal_length = 600
+        self.colors = {}
+        
+        # Estado de alarma
+        self.alarm_active = False
+        self.closest_distance = float('inf')
+        self.closest_object = None
+        
+        # Distancias de alarma (en cm)
+        self.DANGER_DISTANCE = 50
+        self.WARNING_DISTANCE = 100
+        
+        # Control de streaming
+        self.running = True
+        
+    def calculate_distance(self, real_height, pixel_height):
+        if pixel_height == 0:
+            return 0
+        distance = (real_height * self.focal_length) / pixel_height
+        return distance
+    
+    def get_color_for_class(self, class_name):
+        if class_name not in self.colors:
+            np.random.seed(hash(class_name) % 2**32)
+            self.colors[class_name] = tuple(np.random.randint(100, 255, 3).tolist())
+        return self.colors[class_name]
+    
+    def process_frame(self, frame):
+        # Resetear estado de alarma
+        self.alarm_active = False
+        self.closest_distance = float('inf')
+        self.closest_object = None
+        
+        # Redimensionar para procesamiento más rápido
+        height, width = frame.shape[:2]
+        max_width = 640
+        if width > max_width:
+            scale = max_width / width
+            new_width = max_width
+            new_height = int(height * scale)
+            frame_resized = cv2.resize(frame, (new_width, new_height))
+            scale_back = width / max_width
+        else:
+            frame_resized = frame.copy()
+            scale_back = 1
+        
+        # Detección con YOLO
+        results = self.model(frame_resized, conf=0.5, verbose=False, imgsz=640)
+        
+        for result in results:
+            boxes = result.boxes
+            
+            for box in boxes:
+                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                
+                # Escalar coordenadas de vuelta al tamaño original
+                x1 = int(x1 * scale_back)
+                y1 = int(y1 * scale_back)
+                x2 = int(x2 * scale_back)
+                y2 = int(y2 * scale_back)
+                
+                cls = int(box.cls[0])
+                conf = float(box.conf[0])
+                class_name = self.model.names[cls]
+                
+                pixel_height = y2 - y1
+                
+                # Calcular distancia
+                distance = None
+                if class_name in self.KNOWN_DISTANCES:
+                    real_height = self.KNOWN_DISTANCES[class_name]
+                    distance = self.calculate_distance(real_height, pixel_height)
+                    
+                    if distance < self.closest_distance:
+                        self.closest_distance = distance
+                        self.closest_object = class_name
+                
+                # Determinar color según distancia
+                if distance:
+                    if distance < self.DANGER_DISTANCE:
+                        box_color = (0, 0, 255)
+                        self.alarm_active = True
+                        thickness = 4
+                    elif distance < self.WARNING_DISTANCE:
+                        box_color = (0, 165, 255)
+                        thickness = 3
+                    else:
+                        box_color = (0, 255, 0)
+                        thickness = 2
+                else:
+                    box_color = self.get_color_for_class(class_name)
+                    thickness = 2
+                
+                # Dibujar en el frame original
+                cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, thickness)
+                
+                # Preparar etiqueta
+                if distance:
+                    label = f"{class_name}: {distance:.0f}cm"
+                else:
+                    label = f"{class_name}"
+                
+                # Fondo para texto
+                text_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)[0]
+                cv2.rectangle(frame, (x1, y1 - text_size[1] - 10), 
+                            (x1 + text_size[0] + 10, y1), box_color, -1)
+                
+                cv2.putText(frame, label, (x1 + 5, y1 - 5),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+                
+                # Centro del objeto
+                center_x = (x1 + x2) // 2
+                center_y = (y1 + y2) // 2
+                cv2.circle(frame, (center_x, center_y), 6, box_color, -1)
+                
+                # Distancia grande si está cerca
+                if distance and distance < self.WARNING_DISTANCE:
+                    dist_text = f"{distance:.0f}cm"
+                    cv2.putText(frame, dist_text, (center_x - 40, center_y + 30),
+                               cv2.FONT_HERSHEY_SIMPLEX, 1.5, box_color, 4)
+        
+        # Overlay de alarma
+        if self.alarm_active:
+            overlay = frame.copy()
+            cv2.rectangle(overlay, (0, 0), (frame.shape[1], frame.shape[0]), 
+                         (0, 0, 255), 30)
+            frame = cv2.addWeighted(overlay, 0.3, frame, 0.7, 0)
+            
+            alert_text = f"¡PELIGRO! {self.closest_object.upper()}"
+            alert_text2 = f"A {self.closest_distance:.0f}CM"
+            
+            # Usar fuente válida (FONT_HERSHEY_DUPLEX para estilo "más fuerte")
+            text_size = cv2.getTextSize(alert_text, cv2.FONT_HERSHEY_DUPLEX, 2, 4)[0]
+            text_x = (frame.shape[1] - text_size[0]) // 2
+            text_y = 80
+            
+            cv2.rectangle(frame, (text_x - 20, text_y - text_size[1] - 20),
+                         (text_x + text_size[0] + 20, text_y + 20), (0, 0, 255), -1)
+            
+            cv2.putText(frame, alert_text, (text_x, text_y),
+                       cv2.FONT_HERSHEY_DUPLEX, 2, (255, 255, 255), 4)
+            
+            text_size2 = cv2.getTextSize(alert_text2, cv2.FONT_HERSHEY_DUPLEX, 1.5, 3)[0]
+            text_x2 = (frame.shape[1] - text_size2[0]) // 2
+            cv2.putText(frame, alert_text2, (text_x2, text_y + 60),
+                       cv2.FONT_HERSHEY_DUPLEX, 1.5, (255, 255, 255), 3)
+        
+        # Indicador de estado
+        status_color = (0, 0, 255) if self.alarm_active else (0, 255, 0)
+        status_text = "ALERTA" if self.alarm_active else "SEGURO"
+        cv2.circle(frame, (40, 40), 25, status_color, -1)
+        # Reemplazado FONT_HERSHEY_BOLD por FONT_HERSHEY_DUPLEX
+        cv2.putText(frame, status_text, (80, 50),
+                   cv2.FONT_HERSHEY_DUPLEX, 1, status_color, 2)
+        
+        return frame
+    
+    def generate_frames(self):
+        """Genera frames para streaming de video"""
+        print("🎥 Iniciando streaming de video...")
+        frame_count = 0
+        
+        while self.running:
+            success, frame = self.cap.read()
+            
+            if not success or frame is None:
+                # Si no viene frame, esperar un poco (evita bucle quemando CPU)
+                time.sleep(0.05)
+                continue
+            
+            try:
+                # Procesar frame
+                processed_frame = self.process_frame(frame)
+                
+                # Codificar a JPEG
+                ret, buffer = cv2.imencode('.jpg', processed_frame,
+                                          [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                
+                if not ret:
+                    continue
+                
+                frame_bytes = buffer.tobytes()
+                content_length = str(len(frame_bytes)).encode()
+                
+                # Yield frame en formato multipart (con Content-Length)
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n'
+                       b'Content-Length: ' + content_length + b'\r\n\r\n' + frame_bytes + b'\r\n')
+                
+                frame_count += 1
+                if frame_count % 30 == 0:
+                    print(f"📹 Frames procesados: {frame_count}")
+                
+            except Exception as e:
+                print(f"❌ Error procesando frame: {e}")
+                traceback.print_exc()
+                continue
+    
+    def get_alarm_status(self):
+        """Retorna el estado de alarma"""
+        return {
+            'alarm': self.alarm_active,
+            'distance': self.closest_distance if self.closest_distance != float('inf') else 0,
+            'object': self.closest_object if self.closest_object else 'Ninguno'
+        }
+    
+    def stop(self):
+        """Detener el detector"""
+        self.running = False
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+
+# Instancia global del detector
+detector = None
+
+# HTML template (con un pequeño ajuste JS para detectar el primer frame)
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Detector de Distancia IA</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        /* ... (estilos iguales a los tuyos, omitidos por brevedad) ... */
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); font-family: Arial, sans-serif; overflow: hidden; }
+        .container { width: 100vw; height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 10px; }
+        .video-container { width: 95vw; max-width: 800px; border-radius: 20px; overflow: hidden; box-shadow: 0 20px 60px rgba(0,0,0,0.5); position: relative; background: #000; }
+        #videoStream { width: 100%; height: auto; display: block; background: #000; }
+        .alarm-overlay { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(255, 0, 0, 0); pointer-events: none; transition: background 0.3s; z-index: 1000; }
+        .alarm-overlay.active { background: rgba(255, 0, 0, 0.3); animation: pulse 0.5s infinite; }
+        @keyframes pulse { 0%, 100% { background: rgba(255, 0, 0, 0.3); } 50% { background: rgba(255, 0, 0, 0.6); } }
+        .status-bar { background: rgba(0, 0, 0, 0.7); color: white; padding: 15px; text-align: center; font-size: 18px; font-weight: bold; margin-top: 10px; border-radius: 10px; width: 95vw; max-width: 800px; }
+        .status-bar.danger { background: rgba(255, 0, 0, 0.9); animation: blink 0.5s infinite; }
+        @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
+        h1 { color: white; text-align: center; margin-bottom: 20px; text-shadow: 2px 2px 4px rgba(0,0,0,0.5); font-size: 24px; }
+        .loading { color: white; font-size: 18px; text-align: center; padding: 20px; }
+    </style>
+</head>
+<body>
+    <div class="alarm-overlay" id="alarmOverlay"></div>
+    
+    <div class="container">
+        <h1>🎯 Detector de Distancia con IA</h1>
+        
+        <div class="video-container">
+            <img id="videoStream" src="{{ url_for('video_feed') }}" alt="Video Stream">
+            <div class="loading" id="loading">Cargando video...</div>
+        </div>
+        
+        <div class="status-bar" id="statusBar">
+            Conectando...
+        </div>
+    </div>
+    
+    <audio id="alarmSound" loop>
+        <source src="data:audio/wav;base64,UklGRnoGAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQoGAACBhYqFbF1fdJivrJBhNjVgodDbq2EcBj+a2/LDciUFLIHO8tiJNwgZaLvt559NEAxQp+PwtmMcBjiR1/LMeSwFJHfH8N2QQAoUXrTp66hVFApGn+DyvmwhBTGH0fPTgjMGHm7A7+OZSA0PVqzn7qxdGAg+mNz0yHInCR1rvu7mnEoOD1ms5/CtWRcJPJXY88p2KwYdcsLu45JBDAxPqOTrr1oTCkKX3PLLdSsGHW/A7eSXRAwMT6jk669aEwpCl9zyy3UrBh1vwO3kl0QMDEyo5OqvWBMKQJXa88p0LAYfb8Ps45JCDAw=" type="audio/wav">
+    </audio>
+    
+    <script>
+        const alarmOverlay = document.getElementById('alarmOverlay');
+        const statusBar = document.getElementById('statusBar');
+        const alarmSound = document.getElementById('alarmSound');
+        const videoStream = document.getElementById('videoStream');
+        const loading = document.getElementById('loading');
+        let lastAlarmState = false;
+        
+        // Fallback robusto para ocultar loading cuando llega el primer frame.
+        const checkFrameLoaded = setInterval(() => {
+            // Para <img> con MJPEG multipart, naturalWidth se llena cuando llega un frame.
+            if (videoStream && videoStream.naturalWidth && videoStream.naturalWidth > 0) {
+                loading.style.display = 'none';
+                clearInterval(checkFrameLoaded);
+            }
+        }, 200);
+        
+        function checkAlarmStatus() {
+            fetch('/alarm_status')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.alarm) {
+                        alarmOverlay.classList.add('active');
+                        statusBar.classList.add('danger');
+                        statusBar.innerHTML = `⚠️ ¡PELIGRO! ${data.object} a ${Math.round(data.distance)}cm`;
+                        
+                        if ('vibrate' in navigator) {
+                            navigator.vibrate([200, 100, 200]);
+                        }
+                        
+                        if (!lastAlarmState) {
+                            alarmSound.play().catch(e => console.log('Audio:', e));
+                        }
+                        lastAlarmState = true;
+                    } else {
+                        alarmOverlay.classList.remove('active');
+                        statusBar.classList.remove('danger');
+                        statusBar.innerHTML = '✅ Todo despejado - Sin obstáculos cercanos';
+                        
+                        if (lastAlarmState) {
+                            alarmSound.pause();
+                            alarmSound.currentTime = 0;
+                        }
+                        lastAlarmState = false;
+                    }
+                })
+                .catch(err => console.error('Error:', err));
+        }
+        
+        // Intervalo un poco más relajado para no saturar la red (200ms es muy agresivo)
+        setInterval(checkAlarmStatus, 400);
+        
+        if ('wakeLock' in navigator) {
+            navigator.wakeLock.request('screen').catch(err => console.log('Wake lock:', err));
+        }
+    </script>
+</body>
+</html>
+"""
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+@app.route('/video_feed')
+def video_feed():
+    """Ruta de streaming de video"""
+    # stream_with_context protege el contexto de flask para que el generador
+    # pueda usar cosas relacionadas con la petición si fuera necesario.
+    response = Response(stream_with_context(detector.generate_frames()),
+                        mimetype='multipart/x-mixed-replace; boundary=frame')
+    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    response.headers['Pragma'] = 'no-cache'
+    return response
+
+@app.route('/alarm_status')
+def alarm_status():
+    """API para obtener estado de alarma"""
+    status = detector.get_alarm_status()
+    return jsonify(status)
+
+def main():
+    global detector
+    
+    print("=== Detector de Distancia con IA ===\n")
+    print("Opciones:")
+    print("1. Usar webcam de la computadora")
+    print("2. Usar cámara IP del celular")
+    
+    choice = input("\nSelecciona opción (1 o 2): ").strip()
+    
+    if choice == "2":
+        ip = input("Ingresa la IP del celular: ").strip()
+        port = input("Puerto (default 8080): ").strip() or "8080"
+        camera_source = f"http://{ip}:{port}/video"
+        print(f"\n📷 Conectando a: {camera_source}")
+    else:
+        camera_source = 0
+    
+    try:
+        detector = AIDistanceDetector(camera_source)
+        
+        hostname = socket.gethostname()
+        # intenta obtener IP local (puede devolver 127.0.0.1 si no está en red)
+        try:
+            local_ip = socket.gethostbyname(hostname)
+        except:
+            local_ip = '127.0.0.1'
+        
+        print(f"\n✅ Detector iniciado!")
+        print(f"\n📱 Abre en tu celular:")
+        print(f"   http://{local_ip}:5000")
+        print(f"\n⚠️  PELIGRO: < 50cm (Rojo)")
+        print(f"⚠️  ADVERTENCIA: < 100cm (Naranja)")
+        print(f"✅ SEGURO: > 100cm (Verde)\n")
+        
+        app.run(host='0.0.0.0', port=5000, threaded=True, debug=False)
+        
+    except KeyboardInterrupt:
+        print("\n\n👋 Cerrando detector...")
+        if detector:
+            detector.stop()
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+        traceback.print_exc()
+
+if __name__ == "__main__":
+    main()
